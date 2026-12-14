@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 use tauri::{Emitter, Listener, Manager};
@@ -26,6 +27,23 @@ const MIN_MODEL_SIZE: u64 = 256 * 1024;
 /// usually clears within a second, so retry the swap before giving up.
 const PUBLISH_ATTEMPTS: u32 = 5;
 const PUBLISH_RETRY_DELAY: Duration = Duration::from_millis(200);
+
+/// Downloads to the same destination share a `.part` file. Serialize those transfers so an
+/// overlapping update/install cannot truncate or rename another transfer's staging file.
+static DOWNLOAD_LOCKS: OnceLock<tokio::sync::Mutex<std::collections::HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> =
+    OnceLock::new();
+
+async fn destination_download_lock(destination: &Path) -> tokio::sync::OwnedMutexGuard<()> {
+    let locks = DOWNLOAD_LOCKS.get_or_init(|| tokio::sync::Mutex::new(std::collections::HashMap::new()));
+    let lock = {
+        let mut locks = locks.lock().await;
+        locks
+            .entry(destination.to_path_buf())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    };
+    lock.lock_owned().await
+}
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -221,6 +239,9 @@ async fn download_to_partial(
     integrity: &DownloadIntegrity,
     show_system_progress: bool,
 ) -> Result<DownloadOutcome> {
+    // The staging filename is deterministic (`<destination>.part`), so every operation that may
+    // create, validate, remove, or publish it must hold the same per-destination lock.
+    let _destination_guard = destination_download_lock(destination).await;
     let partial = partial_path(destination);
 
     // A previous run may have finished and verified the download but failed to swap it in. Those
@@ -563,3 +584,4 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 }
+
